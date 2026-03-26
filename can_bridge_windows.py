@@ -6,12 +6,16 @@ UDP_IP_LOCAL = "0.0.0.0"  # Local IP to bind to
 #UDP_IP_LOCAL = "158.196.93.122"
 UDP_PORT = 7777  # Port to listen on
 UDP_DEST_PORT = 7777  # Destination UDP port
-UDP_DEST_IP = "x.x.x.x" # Comment out or set to None to use dynamic client tracking
 #UDP_DEST_IP = None
 
 VECTOR_CAN_CHANNEL = '0'  # Adjust if needed
 BITRATE = 500000  # Standard CAN bitrate
 DATA_BITRATE = 2000000  # CAN FD data bitrate (2 Mbps)
+
+
+def _is_vector_fd_flag_error(exception):
+    error_text = str(exception).upper()
+    return "XL_ERR_INVALID_FDFLAG_MODE20" in error_text or "ERROR CODE 515" in error_text
 
 def main():
     # Setup UDP
@@ -20,21 +24,44 @@ def main():
     print(f"Listening for UDP messages on {UDP_IP_LOCAL}:{UDP_PORT}")
 
     # Initialize Vector CAN bus
+    bus = None
+    vector_fd_enabled = False
     try:
         # Try with explicit data bitrate first
-        bus = can.Bus(interface="vector", channel=VECTOR_CAN_CHANNEL, bitrate=BITRATE, 
-                     data_bitrate=DATA_BITRATE, app_name="Canoe", fd=True)
-        print("Connected to Vector Virtual CAN with FD support.")
+        bus = can.Bus(
+            interface="vector",
+            channel=VECTOR_CAN_CHANNEL,
+            bitrate=BITRATE,
+            data_bitrate=DATA_BITRATE,
+            app_name="Canoe",
+            fd=True,
+        )
+        vector_fd_enabled = True
+        print("Connected to Vector CAN with FD support.")
     except Exception as e:
         try:
             # Fallback: try without setting bitrates (use existing settings)
-            print(f"First attempt failed: {e}")
-            print("Trying to connect using existing channel settings...")
+            print(f"FD init with explicit bitrates failed: {e}")
+            print("Trying FD init using existing channel settings...")
             bus = can.Bus(interface="vector", channel=VECTOR_CAN_CHANNEL, app_name="Canoe", fd=True)
-            print("Connected to Vector Virtual CAN with FD support (using existing settings).")
+            vector_fd_enabled = True
+            print("Connected to Vector CAN with FD support (existing channel settings).")
         except Exception as e2:
-            print(f"Error connecting to Vector CAN: {e2}")
-            return
+            try:
+                print(f"FD init failed: {e2}")
+                print("Falling back to classic CAN mode (fd=False)...")
+                bus = can.Bus(
+                    interface="vector",
+                    channel=VECTOR_CAN_CHANNEL,
+                    bitrate=BITRATE,
+                    app_name="Canoe",
+                    fd=False,
+                )
+                vector_fd_enabled = False
+                print("Connected to Vector CAN in classic mode (FD disabled).")
+            except Exception as e3:
+                print(f"Error connecting to Vector CAN: {e3}")
+                return
       # Create CAN listener with client tracking
     can_listener = CanToUdp(sock)
     notifier = can.Notifier(bus, [can_listener])
@@ -54,6 +81,9 @@ def main():
             print(f"Raw UDP message from {addr}: '{message_str}'")  # Debug output
             parts = message_str.split(',')
             print(f"Split parts: {parts}")  # Debug output
+
+            brs_flag = '0'
+            esi_flag = '0'
             
             # Update the CAN listener with the current client address
             can_listener.set_current_client(addr)
@@ -80,22 +110,63 @@ def main():
                 can_data = bytes.fromhex(hex_data)
             else:
                 raise ValueError(f"Invalid message format: expected at least 2 parts, got {len(parts)}")
+
+            if len(can_data) > 64:
+                raise ValueError(f"CAN payload too long: {len(can_data)} bytes (max 64 for CAN FD)")
             
             # Check if CAN ID is valid and determine if extended ID is needed
             is_extended_id = can_id > 0x7FF  # Standard CAN limit is 0x7FF (2047)
             if is_extended_id and can_id > 0x1FFFFFFF:  # Extended CAN limit
                 raise ValueError(f"CAN ID {can_id} (0x{can_id:X}) exceeds maximum extended CAN ID (0x1FFFFFFF)")
               # Create and send CAN message
+            requested_fd = is_fd
+            if requested_fd and not vector_fd_enabled:
+                if len(can_data) > 8:
+                    raise ValueError("Received CAN FD frame (>8 bytes) but channel is in classic CAN mode")
+                print("FD requested but channel is classic CAN; sending as classic frame.")
+                is_fd = False
+                brs_flag = '0'
+                esi_flag = '0'
+
             msg = can.Message(
                 arbitration_id=can_id, 
                 data=can_data, 
                 is_extended_id=is_extended_id, 
                 is_fd=is_fd,
-                bitrate_switch=bool(int(brs_flag)) if 'brs_flag' in locals() else False,
-                error_state_indicator=bool(int(esi_flag)) if 'esi_flag' in locals() else False
+                bitrate_switch=bool(int(brs_flag)) if is_fd else False,
+                error_state_indicator=bool(int(esi_flag)) if is_fd else False
             )
-            bus.send(msg)
-            print(f"Received from {addr}: CAN ID={can_id} (0x{can_id:X}), Data={hex_data}, FD={is_fd}, Extended={is_extended_id} -> Sent to Vector CAN")
+            try:
+                bus.send(msg)
+            except Exception as send_error:
+                if requested_fd and _is_vector_fd_flag_error(send_error):
+                    if len(can_data) > 8:
+                        raise ValueError(
+                            "Vector channel rejected FD flag (error 515) and payload is >8 bytes; cannot down-convert to classic CAN"
+                        ) from send_error
+
+                    print("Vector rejected FD flag (error 515). Switching runtime mode to classic CAN and retrying frame.")
+                    vector_fd_enabled = False
+                    classic_msg = can.Message(
+                        arbitration_id=can_id,
+                        data=can_data,
+                        is_extended_id=is_extended_id,
+                        is_fd=False,
+                        bitrate_switch=False,
+                        error_state_indicator=False,
+                    )
+                    bus.send(classic_msg)
+                    is_fd = False
+                    brs_flag = '0'
+                    esi_flag = '0'
+                else:
+                    raise
+
+            print(
+                f"Received from {addr}: CAN ID={can_id} (0x{can_id:X}), Data={hex_data}, "
+                f"FD={is_fd}, BRS={bool(int(brs_flag)) if is_fd else False}, "
+                f"ESI={bool(int(esi_flag)) if is_fd else False}, Extended={is_extended_id} -> Sent to Vector CAN"
+            )
 
         except Exception as e:
             print(f"Error processing message: {e}")
